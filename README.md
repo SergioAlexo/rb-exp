@@ -1,0 +1,147 @@
+# rb-exp
+
+**Export playlists to a rekordbox-compatible USB stick for CDJs and XDJs from the command line, without opening rekordbox.**
+
+rb-exp keeps what you prepared in rekordbox: **hot cues A–H, memory cues, loops, cue colours and names, beat grids (including manual grid edits), waveforms, track colours, ratings and artwork**. Tracks rekordbox has never seen still work: rb-exp generates their beat grid and waveforms from the audio.
+
+It works like yt-dlp: one small CLI that does one job well, plus a Rust library (MIT) you can build your own tools on.
+
+```text
+$ rb-exp export E:\ --playlist "Gigs/Friday"
+[52/52] Fisher - Losing It.mp3
+Exported 1 playlist(s), 52 track(s)
+  in rekordbox: 52  with rekordbox analysis: 52  generated: 0  hot cues: 187
+  copied: 52  already there: 0  artwork: 52  pruned: 0
+```
+
+## What ends up on the stick
+
+- `PIONEER/rekordbox/export.pdb`: the database every CDJ/XDJ reads
+- `PIONEER/rekordbox/exportLibrary.db`: OneLibrary, for CDJ-3000X, XDJ-AZ and OPUS-QUAD
+- `PIONEER/USBANLZ/…`: beat grids, waveforms and cues (`.DAT`, `.EXT`, `.2EX`)
+- `PIONEER/Artwork/…` and the audio in `Contents/`
+
+Running the same command again only copies what changed.
+
+## Install
+
+```sh
+cargo install rb-exp
+```
+
+Or download a binary from [Releases](https://github.com/sergioalexo/rb-exp/releases).
+
+## Usage
+
+```sh
+# What's in rekordbox?
+rb-exp list
+
+# One playlist, by name or full "Folder/Name" path
+rb-exp export E:\ -p "Friday"
+rb-exp export E:\ -p "Gigs/2026/Friday"
+
+# A whole rekordbox folder, or everything
+rb-exp export E:\ -f "Gigs"
+rb-exp export E:\ --all
+
+# No rekordbox at all: an M3U file or a folder of tracks
+rb-exp export /Volumes/STICK --m3u ~/sets/warmup.m3u8 --dir ~/Music/Promos --recursive
+
+# Check first, write nothing
+rb-exp export E:\ -f "Gigs" --dry-run
+
+# Make the stick match exactly: also delete tracks that are no longer in any exported playlist
+rb-exp export E:\ -f "Gigs" --prune
+```
+
+| Option | |
+|---|---|
+| `-p, --playlist NAME` | rekordbox playlist by name or `Folder/Name` (repeatable) |
+| `-f, --folder FOLDER` | every playlist in a rekordbox folder (repeatable) |
+| `--all` | every rekordbox playlist |
+| `--m3u FILE` | an M3U/M3U8 playlist (repeatable) |
+| `--dir DIR` (`-r`) | a folder of audio files, optionally with subfolders (repeatable) |
+| `--request FILE` | a JSON export request (below) |
+| `--into FOLDER` | put everything inside this folder on the stick |
+| `--no-artwork` | skip cover art |
+| `--no-onelibrary` | skip `exportLibrary.db` |
+| `--no-generate` | skip tracks rekordbox never analysed instead of analysing them |
+| `--prune` | delete unused audio and analysis files from the stick (removable drives only) |
+| `--no-rekordbox` | ignore rekordbox's library |
+| `--db FILE` | use a different `master.db` |
+| `-n, --dry-run` | report what would happen, write nothing |
+| `--save-xml FILE` | also save the `collection.xml` that rb-exp generated |
+| `--json` | one JSON object per line: `progress` events, then a `summary` |
+
+Exit codes: `0` ok, `1` error, `3` some tracks failed to copy, `130` cancelled with Ctrl-C (run the same command again to finish).
+
+### JSON request
+
+For scripts and other apps: pass a list of playlists and paths, and rb-exp fills in everything rekordbox knows about each file.
+
+```json
+{
+  "device": "E:\\",
+  "playlists": [
+    { "name": "Friday", "folders": ["Gigs"], "tracks": [{ "path": "D:/Music/track.mp3" }] }
+  ],
+  "artwork": true,
+  "oneLibrary": true,
+  "generateAnalysis": true,
+  "prune": false
+}
+```
+
+Tracks rekordbox doesn't know can also carry `title`, `artist`, `album`, `genre`, `key`, `bpm`, `year`, `duration`, `rating` and `comment`.
+
+## Library
+
+```toml
+[dependencies]
+rb-exp = { version = "0.1", default-features = false }   # no CLI dependencies
+```
+
+```rust
+use rb_exp::{export, rekordbox, CancelToken, ExportPlaylist, ExportRequest, ExportTrack};
+
+// Read rekordbox's playlists (read-only)
+let db = rekordbox::default_db_path().unwrap();
+let playlists = rekordbox::with_plain_db(&db, rekordbox::read_playlists)?;
+
+// Export one
+let pl = &playlists[0];
+let req = ExportRequest::new("E:\\", vec![ExportPlaylist {
+    name: pl.name.clone(),
+    folders: pl.folders.clone(),
+    tracks: pl.tracks.iter().map(ExportTrack::from_path).collect(),
+}]);
+let summary = export::run(&req, &(), &CancelToken::new())?;
+```
+
+The library modules:
+
+- `export`: export requests, the generated `collection.xml`, `preview` and `run`, with progress reporting and cancel
+- `rekordbox`: read-only access to rekordbox 6/7's encrypted `master.db` (tracks, cues, playlists)
+- `sqlcipher`: a pure-Rust SQLCipher 4 decryptor (no OpenSSL), with every page's HMAC verified
+- `tags` (feature `tags`): playlists from M3U files and folders, with tags read from the files
+
+## How it works
+
+1. **rekordbox's library is read, never written.** `master.db` is decrypted page by page into a temporary copy, which is deleted afterwards. If rekordbox is open while it saves, the read can fail its checks; close rekordbox and run again.
+2. **Hot cues come straight from `djmdCue`.** `Kind` 1–3 = A–C and 5–9 = D–H (4 is not a hot cue), 0 = memory cue, and `OutMsec` > 0 means a loop. Colours map to the nearest of rekordbox's 16 hot cue colours.
+3. **Beat grids come from rekordbox's own analysis file.** The tempo list is read from the same `PQTZ` section, so the exporter recognises the analysis as matching and copies it unchanged, instead of re-analysing.
+4. **The device files are written by [baken-export](https://github.com/M-Igashi/baken)** (MIT), which reproduces rekordbox's own export byte for byte wherever it can.
+
+## Credits
+
+- [baken](https://github.com/M-Igashi/baken) by M-Igashi: the device format writer
+- Extracted from [Media Fetch](https://github.com/sergioalexo/music-tag-cleaner), a music tagging app for DJs
+
+## Disclaimer
+
+Not affiliated with, endorsed by or connected to AlphaTheta Corporation or Pioneer DJ. rekordbox, CDJ and XDJ are their trademarks, used here only to describe compatibility. Test a stick before a gig.
+
+## License
+
+[MIT](LICENSE)
