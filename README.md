@@ -2,7 +2,7 @@
 
 **Export playlists to a rekordbox-compatible USB stick for CDJs and XDJs from the command line, without opening rekordbox.**
 
-rb-exp keeps what you prepared in rekordbox: **hot cues A–H, memory cues, loops, the Active Loop, hot cue and memory cue colours, cue names, beat grids (including manual grid edits), waveforms, track colours, ratings and artwork**. Tracks rekordbox has never seen still work: rb-exp generates their beat grid and waveforms from the audio.
+rb-exp keeps what you prepared in rekordbox: **hot cues A–H, memory cues, loops, the Active Loop, hot cue and memory cue colours, cue names, beat grids (including manual grid edits), waveforms, track colours, ratings and artwork**, and your **smart playlists**, written as the tracks their rules match today. Tracks rekordbox has never seen still work: rb-exp generates their beat grid and waveforms from the audio.
 
 It works like yt-dlp: one small CLI that does one job well, plus a Rust library (MIT) you can build your own tools on.
 
@@ -163,21 +163,22 @@ The library modules:
 2. **Cues come straight from `djmdCue`.** `Kind` 1–3 = A–C and 5–9 = D–H, 0 = memory cue, 4 = the memory loop set as the track's Active Loop, and `OutMsec` > 0 means a loop. Hot cue colours map to the nearest of rekordbox's 16 hot cue colours; memory cue colours (`Color` 0–7) and the Active Loop go through baken's name markers, since rekordbox's XML has no field for them.
 3. **Beat grids come from rekordbox's own analysis file.** The tempo list is read from the same `PQTZ` section, so the exporter recognises the analysis as matching and copies it unchanged, instead of re-analysing.
 4. **The device files are written by [baken-export](https://github.com/M-Igashi/baken)** (MIT), which reproduces rekordbox's own export byte for byte wherever it can.
-5. **It checks free space before writing anything**, including on Windows, where baken can't read it itself, so a full stick never ends up half written.
+5. **Smart playlists are worked out from their rules.** rekordbox stores only the rules (`djmdPlaylist.SmartList`) and evaluates them each time it shows the list, so rb-exp does the same over the library and writes the result as an ordinary playlist, as rekordbox's own export does. Rules on genre, artist, album, title and the other text fields, and on My Tags, are checked against a real library. BPM, rating, year, play count, length, colour and dates follow [pyrekordbox](https://github.com/dylanljones/pyrekordbox)'s reading, and a list that uses them gets a warning to compare its track count with rekordbox's. A rule rb-exp doesn't know is reported and the list is skipped, never guessed.
+6. **It checks free space before writing anything**, including on Windows, where baken can't read it itself, so a full stick never ends up half written.
 
 ## Limits
 
 - **Each export replaces the stick's playlists.** Playlists from an earlier export disappear from the player's menus, though their audio stays. Export everything you want on the stick in one command.
 - Hot cues I–P (rekordbox's 16-cue mode) aren't on the stick yet. rb-exp passes them on, but baken drops them until [M-Igashi/baken#421](https://github.com/M-Igashi/baken/pull/421) is released.
-- Smart playlists are skipped, because rekordbox doesn't store their tracks.
+- Smart playlists with nested rule groups, or a rule on Mix Name, are skipped with a message. `rb-exp list` shows which, if any.
 - Cues you change on a player are replaced by rekordbox's on the next export.
 - Exports are checked against baken's own parser and real rekordbox libraries, not on every player model. Test a stick on your own decks before a gig.
 
 ## Credits
 
 - [baken](https://github.com/M-Igashi/baken) by M-Igashi: the device format writer
-- [pyrekordbox](https://github.com/dylanljones/pyrekordbox) and [rekordcrate](https://github.com/holzhaus/rekordcrate): their documentation of the My Settings format
-- Extracted from [Media Fetch](https://github.com/sergioalexo/music-tag-cleaner), a music tagging app for DJs
+- [pyrekordbox](https://github.com/dylanljones/pyrekordbox) and [rekordcrate](https://github.com/holzhaus/rekordcrate): their documentation of the My Settings and smart playlist formats
+- Extracted from [Music Tag Cleaner](https://github.com/sergioalexo/music-tag-cleaner) (MTC), a music tagging app for DJs
 
 ## Disclaimer
 

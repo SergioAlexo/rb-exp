@@ -128,7 +128,7 @@ pub fn norm_path(p: &str) -> String {
 }
 
 /// A column as text, whatever type this rekordbox version stores it as.
-fn text(r: &Row, i: usize) -> rusqlite::Result<String> {
+pub(crate) fn text(r: &Row, i: usize) -> rusqlite::Result<String> {
     Ok(match r.get_ref(i)? {
         rusqlite::types::ValueRef::Null => String::new(),
         rusqlite::types::ValueRef::Integer(n) => n.to_string(),
@@ -247,9 +247,16 @@ pub struct RbPlaylist {
     pub name: String,
     /// Folder names above it, outermost first.
     pub folders: Vec<String>,
-    /// Smart playlists have no stored members (rekordbox evaluates them live),
-    /// so `tracks` is empty for them.
+    /// A smart playlist: rekordbox stores only its rules, so `tracks` is what
+    /// they match in the library now (see [`crate::smart`]).
     pub smart: bool,
+    /// Why a smart playlist's rules couldn't be worked out (`tracks` is then
+    /// empty), or a caution about rules no real library has confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_note: Option<String>,
+    /// True when `smart_note` explains an empty `tracks` rather than cautions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smart_failed: bool,
     /// File paths, in playlist order.
     pub tracks: Vec<String>,
 }
@@ -295,21 +302,23 @@ pub fn read_playlists(conn: &Connection) -> Result<Vec<RbPlaylist>, String> {
         name: String,
         attr: i64,
         seq: i64,
+        rules: String,
     }
     let mut children: HashMap<String, Vec<Node>> = HashMap::new();
     {
         let mut st = conn
             .prepare(
-                "SELECT ID, Seq, Name, Attribute, ParentID FROM djmdPlaylist
+                "SELECT ID, Seq, Name, Attribute, ParentID, SmartList FROM djmdPlaylist
                  WHERE COALESCE(rb_local_deleted, 0) = 0",
             )
             .map_err(e)?;
-        let rows =
-            st.query_map([], |r| Ok((text(r, 0)?, num(r, 1)?, text(r, 2)?, num(r, 3)?, text(r, 4)?))).map_err(e)?;
+        let rows = st
+            .query_map([], |r| Ok((text(r, 0)?, num(r, 1)?, text(r, 2)?, num(r, 3)?, text(r, 4)?, text(r, 5)?)))
+            .map_err(e)?;
         for row in rows {
-            let (id, seq, name, attr, parent) = row.map_err(e)?;
+            let (id, seq, name, attr, parent, rules) = row.map_err(e)?;
             let parent = if parent.is_empty() || parent == "root" { String::new() } else { parent };
-            children.entry(parent).or_default().push(Node { id, name, attr, seq });
+            children.entry(parent).or_default().push(Node { id, name, attr, seq, rules });
         }
     }
     for list in children.values_mut() {
@@ -317,6 +326,7 @@ pub fn read_playlists(conn: &Connection) -> Result<Vec<RbPlaylist>, String> {
     }
 
     let mut out = Vec::new();
+    let mut rules: HashMap<String, String> = HashMap::new();
     // Depth-first from the root; `path` guards against a corrupt parent cycle.
     fn walk(
         parent: &str,
@@ -324,6 +334,7 @@ pub fn read_playlists(conn: &Connection) -> Result<Vec<RbPlaylist>, String> {
         path: &mut Vec<String>,
         children: &HashMap<String, Vec<Node>>,
         members: &mut HashMap<String, Vec<String>>,
+        rules: &mut HashMap<String, String>,
         out: &mut Vec<RbPlaylist>,
     ) {
         let Some(list) = children.get(parent) else { return };
@@ -334,22 +345,57 @@ pub fn read_playlists(conn: &Connection) -> Result<Vec<RbPlaylist>, String> {
             if n.attr == 1 {
                 folders.push(n.name.clone());
                 path.push(n.id.clone());
-                walk(&n.id, folders, path, children, members, out);
+                walk(&n.id, folders, path, children, members, rules, out);
                 path.pop();
                 folders.pop();
             } else {
+                if n.attr == 4 {
+                    rules.insert(n.id.clone(), n.rules.clone());
+                }
                 out.push(RbPlaylist {
                     id: n.id.clone(),
                     name: n.name.clone(),
                     folders: folders.clone(),
                     smart: n.attr == 4,
+                    smart_note: None,
+                    smart_failed: false,
                     tracks: members.remove(&n.id).unwrap_or_default(),
                 });
             }
         }
     }
-    walk("", &mut Vec::new(), &mut Vec::new(), &children, &mut members, &mut out);
+    walk("", &mut Vec::new(), &mut Vec::new(), &children, &mut members, &mut rules, &mut out);
+    if out.iter().any(|p| p.smart) {
+        fill_smart(conn, &mut out, &rules)?;
+    }
     Ok(out)
+}
+
+/// Work out each smart playlist's tracks from its rules.
+fn fill_smart(conn: &Connection, out: &mut [RbPlaylist], rules: &HashMap<String, String>) -> Result<(), String> {
+    let tracks = crate::smart::read_tracks(conn)?;
+    let today = crate::smart::today();
+    for p in out.iter_mut().filter(|p| p.smart) {
+        match crate::smart::SmartList::parse(rules.get(&p.id).map(String::as_str).unwrap_or("")) {
+            Ok(list) => {
+                p.tracks = tracks.iter().filter(|t| list.matches(t, today)).map(|t| t.path.clone()).collect();
+                let unverified = list.unverified();
+                if !unverified.is_empty() {
+                    p.smart_note = Some(format!(
+                        "its {} rule{} haven't been checked against rekordbox yet; compare its {} tracks with rekordbox's count",
+                        unverified.join(", "),
+                        if unverified.len() == 1 { "" } else { "s" },
+                        p.tracks.len()
+                    ));
+                }
+            }
+            Err(why) => {
+                p.smart_note = Some(why);
+                p.smart_failed = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -359,13 +405,27 @@ mod tests {
     fn fixture() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE djmdPlaylist(ID TEXT, Seq INTEGER, Name TEXT, Attribute INTEGER, ParentID TEXT, rb_local_deleted INTEGER);
+            r#"CREATE TABLE djmdPlaylist(ID TEXT, Seq INTEGER, Name TEXT, Attribute INTEGER, ParentID TEXT, SmartList TEXT, rb_local_deleted INTEGER);
              CREATE TABLE djmdSongPlaylist(PlaylistID TEXT, ContentID TEXT, TrackNo INTEGER, rb_local_deleted INTEGER);
-             CREATE TABLE djmdContent(ID TEXT, FolderPath TEXT, rb_local_deleted INTEGER);
-             INSERT INTO djmdPlaylist VALUES ('10', 2, 'Sets', 1, 'root', 0), ('11', 1, 'Warm-up', 0, '10', 0),
-                 ('12', 1, 'Loose', 0, 'root', 0), ('13', 2, 'Smart', 4, '10', 0), ('14', 3, 'Gone', 0, 'root', 1);
-             INSERT INTO djmdContent VALUES ('1', 'C:/a.mp3', 0), ('2', 'C:/b.mp3', 0), ('3', 'C:/c.mp3', 1);
-             INSERT INTO djmdSongPlaylist VALUES ('11', '2', 1, 0), ('11', '1', 2, 0), ('11', '3', 3, 0);",
+             CREATE TABLE djmdContent(ID TEXT, FolderPath TEXT, Title TEXT, FileNameL TEXT, Commnt TEXT, ArtistID TEXT,
+                 AlbumID TEXT, OrgArtistID TEXT, ComposerID TEXT, GenreID TEXT, KeyID TEXT, LabelID TEXT, RemixerID TEXT,
+                 BPM INTEGER, Rating INTEGER, ReleaseYear INTEGER, DJPlayCount INTEGER, Length INTEGER, ColorID INTEGER,
+                 StockDate TEXT, created_at TEXT, ReleaseDate TEXT, rb_local_deleted INTEGER);
+             CREATE TABLE djmdArtist(ID TEXT, Name TEXT);
+             CREATE TABLE djmdAlbum(ID TEXT, Name TEXT, AlbumArtistID TEXT);
+             CREATE TABLE djmdGenre(ID TEXT, Name TEXT);
+             CREATE TABLE djmdKey(ID TEXT, ScaleName TEXT);
+             CREATE TABLE djmdLabel(ID TEXT, Name TEXT);
+             CREATE TABLE djmdSongMyTag(ContentID TEXT, MyTagID TEXT, rb_local_deleted INTEGER);
+             INSERT INTO djmdPlaylist VALUES ('10', 2, 'Sets', 1, 'root', NULL, 0), ('11', 1, 'Warm-up', 0, '10', NULL, 0),
+                 ('12', 1, 'Loose', 0, 'root', NULL, 0),
+                 ('13', 2, 'Smart', 4, '10', '<NODE Id="13" LogicalOperator="1" AutomaticUpdate="0"><CONDITION PropertyName="genre" Operator="1" ValueUnit="" ValueLeft="house" ValueRight=""/></NODE>', 0),
+                 ('14', 3, 'Gone', 0, 'root', NULL, 1),
+                 ('15', 3, 'Mixed', 4, '10', '<NODE Id="15" LogicalOperator="1" AutomaticUpdate="0"><CONDITION PropertyName="mixName" Operator="1" ValueUnit="" ValueLeft="x" ValueRight=""/></NODE>', 0);
+             INSERT INTO djmdGenre VALUES ('g1', 'House'), ('g2', 'Techno');
+             INSERT INTO djmdContent(ID, FolderPath, GenreID, rb_local_deleted) VALUES ('1', 'C:/a.mp3', 'g1', 0),
+                 ('2', 'C:/b.mp3', 'g2', 0), ('3', 'C:/c.mp3', 'g1', 1);
+             INSERT INTO djmdSongPlaylist VALUES ('11', '2', 1, 0), ('11', '1', 2, 0), ('11', '3', 3, 0);"#,
         )
         .unwrap();
         c
@@ -375,8 +435,13 @@ mod tests {
     fn playlists_come_in_sidebar_order_with_folders() {
         let pls = read_playlists(&fixture()).unwrap();
         let paths: Vec<String> = pls.iter().map(|p| p.path()).collect();
-        assert_eq!(paths, vec!["Loose", "Sets/Warm-up", "Sets/Smart"]);
+        assert_eq!(paths, vec!["Loose", "Sets/Warm-up", "Sets/Smart", "Sets/Mixed"]);
         assert_eq!(pls[1].tracks, vec!["C:/b.mp3", "C:/a.mp3"]);
-        assert!(pls[2].smart);
+        // A smart list holds what its rules match now (not the deleted track).
+        assert!(pls[2].smart && !pls[2].smart_failed);
+        assert_eq!(pls[2].tracks, vec!["C:/a.mp3"]);
+        // One it can't work out says why and stays empty.
+        assert!(pls[3].smart_failed && pls[3].tracks.is_empty());
+        assert!(pls[3].smart_note.as_deref().unwrap().contains("mixName"));
     }
 }

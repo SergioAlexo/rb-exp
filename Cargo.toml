@@ -1,6 +1,6 @@
 [package]
 name = "rb-exp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
@@ -28,6 +28,8 @@ cli = ["tags", "dep:clap", "dep:ctrlc", "dep:serde_json"]
 baken-export = "4.15.2"
 baken-core = "4.15.2"
 rusqlite = { version = "0.43", features = ["bundled"] }
+# Smart playlist rules; the same version baken-export already uses.
+quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 aes = "0.8"
 cbc = "0.1"

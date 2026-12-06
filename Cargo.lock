@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "rb-exp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.8.4",
  "baken-core",
@@ -1134,6 +1134,7 @@ dependencies = [
  "hmac 0.12.1",
  "lofty",
  "pbkdf2 0.12.2",
+ "quick-xml",
  "rusqlite",
  "serde",
  "serde_json",

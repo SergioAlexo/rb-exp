@@ -174,7 +174,7 @@ fn list(db: Option<PathBuf>, json: bool) -> Result<ExitCode, String> {
     if json {
         let rows: Vec<_> = pls
             .iter()
-            .map(|p| serde_json::json!({ "path": p.path(), "name": p.name, "folders": p.folders, "smart": p.smart, "tracks": p.tracks.len() }))
+            .map(|p| serde_json::json!({ "path": p.path(), "name": p.name, "folders": p.folders, "smart": p.smart, "smartNote": p.smart_note, "tracks": p.tracks.len() }))
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows).unwrap());
         return Ok(ExitCode::SUCCESS);
@@ -189,7 +189,11 @@ fn list(db: Option<PathBuf>, json: bool) -> Result<ExitCode, String> {
                 shown.push(path);
             }
         }
-        let note = if p.smart { "smart, not exportable".to_string() } else { p.tracks.len().to_string() };
+        let note = match (p.smart, p.smart_failed) {
+            (true, true) => format!("smart, can't export: {}", p.smart_note.as_deref().unwrap_or("")),
+            (true, false) => format!("{}, smart", p.tracks.len()),
+            _ => p.tracks.len().to_string(),
+        };
         println!("{}{}  ({note})", "  ".repeat(p.folders.len()), p.name);
     }
     Ok(ExitCode::SUCCESS)
@@ -236,11 +240,16 @@ fn pick<'a>(pls: &'a [RbPlaylist], a: &ExportArgs, warnings: &mut Vec<String>) -
     let mut out = Vec::new();
     for i in want {
         let p = &pls[i];
-        if p.smart {
-            warnings.push(format!("Skipped smart playlist \"{}\": rekordbox doesn't store its tracks", p.path()));
+        if p.smart_failed {
+            let why = p.smart_note.as_deref().unwrap_or("");
+            warnings.push(format!("Skipped smart playlist \"{}\": {why}", p.path()));
         } else if p.tracks.is_empty() {
-            warnings.push(format!("Skipped empty playlist \"{}\"", p.path()));
+            let what = if p.smart { "smart playlist (its rules match no tracks)" } else { "playlist" };
+            warnings.push(format!("Skipped empty {what} \"{}\"", p.path()));
         } else {
+            if let (true, Some(note)) = (p.smart, &p.smart_note) {
+                warnings.push(format!("Smart playlist \"{}\": {note}", p.path()));
+            }
             out.push(p);
         }
     }
