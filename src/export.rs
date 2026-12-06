@@ -234,13 +234,14 @@ fn hot_cue_rgb(index: i64) -> Option<(u8, u8, u8)> {
     MENU.iter().min_by_key(|(code, _)| (code - index).abs()).map(|(_, rgb)| *rgb)
 }
 
-/// `djmdCue.Kind` → XML `Num`: hot cue A-H = 0-7, memory cue or the Active
-/// Loop (kind 4) = -1, else None (hot cues I-P, which baken can't write).
+/// `djmdCue.Kind` → XML `Num`: hot cue A-P = 0-15, memory cue or the Active
+/// Loop (kind 4) = -1, else None. baken 4.15 drops I-P (`Num` 8-15) until
+/// M-Igashi/baken#421 lands; they are passed on so they appear when it does.
 fn hot_cue_num(kind: i64) -> Option<i32> {
     match kind {
         0 | 4 => Some(-1),
         1..=3 => Some(kind as i32 - 1),
-        5..=9 => Some(kind as i32 - 2),
+        5..=17 => Some(kind as i32 - 2),
         _ => None,
     }
 }
@@ -706,7 +707,9 @@ mod tests {
         assert_eq!(hot_cue_num(1), Some(0));
         assert_eq!(hot_cue_num(3), Some(2));
         assert_eq!(hot_cue_num(4), Some(-1));
-        assert_eq!(hot_cue_num(10), None);
+        assert_eq!(hot_cue_num(10), Some(8));
+        assert_eq!(hot_cue_num(17), Some(15));
+        assert_eq!(hot_cue_num(18), None);
         assert_eq!(hot_cue_num(5), Some(3));
         assert_eq!(hot_cue_num(9), Some(7));
     }

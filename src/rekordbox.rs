@@ -99,8 +99,7 @@ pub struct RbTrack {
 #[derive(Debug, Clone)]
 pub struct RbCue {
     /// 0 = memory cue, 1-3 = hot cue A-C, 4 = the memory loop set as the
-    /// track's Active Loop, 5-9 = hot cue D-H (10-17 = I-P, which the stick
-    /// writer doesn't carry).
+    /// track's Active Loop, 5-9 = hot cue D-H, 10-17 = hot cue I-P.
     pub kind: i64,
     pub in_ms: i64,
     /// > `in_ms` makes it a loop; -1 or 0 = none.

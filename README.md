@@ -168,7 +168,7 @@ The library modules:
 ## Limits
 
 - **Each export replaces the stick's playlists.** Playlists from an earlier export disappear from the player's menus, though their audio stays. Export everything you want on the stick in one command.
-- Hot cues I–P (rekordbox's 16-cue mode) aren't written yet: baken writes A–H.
+- Hot cues I–P (rekordbox's 16-cue mode) aren't on the stick yet. rb-exp passes them on, but baken drops them until [M-Igashi/baken#421](https://github.com/M-Igashi/baken/pull/421) is released.
 - Smart playlists are skipped, because rekordbox doesn't store their tracks.
 - Cues you change on a player are replaced by rekordbox's on the next export.
 - Exports are checked against baken's own parser and real rekordbox libraries, not on every player model. Test a stick on your own decks before a gig.
