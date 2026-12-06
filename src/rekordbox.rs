@@ -98,14 +98,26 @@ pub struct RbTrack {
 /// One `djmdCue` row.
 #[derive(Debug, Clone)]
 pub struct RbCue {
-    /// 0 = memory cue, 1-3 = hot cue A-C, 5-9 = hot cue D-H (4 is not a hot cue).
+    /// 0 = memory cue, 1-3 = hot cue A-C, 4 = the memory loop set as the
+    /// track's Active Loop, 5-9 = hot cue D-H (10-17 = I-P, which the stick
+    /// writer doesn't carry).
     pub kind: i64,
     pub in_ms: i64,
     /// > `in_ms` makes it a loop; -1 or 0 = none.
     pub out_ms: i64,
-    /// `ColorTableIndex`, 0 = none.
+    /// `ColorTableIndex`, the hot cue colour; 0 = none.
     pub color_index: i64,
+    /// `Color`, a memory cue's colour: 0-7 = pink, red, orange, yellow, green,
+    /// aqua, blue, purple; -1 or 255 = none.
+    pub color: i64,
+    /// `ActiveLoop` is set.
+    pub active: bool,
     pub comment: String,
+}
+
+struct RbCueRow {
+    content: String,
+    cue: RbCue,
 }
 
 /// Every track in the library, keyed by [`norm_path`] of its file.
@@ -190,20 +202,38 @@ pub fn read_library(conn: &Connection) -> Result<Library, String> {
     {
         let mut st = conn
             .prepare(
-                "SELECT ContentID, Kind, InMsec, OutMsec, ColorTableIndex, Comment FROM djmdCue
+                "SELECT ContentID, Kind, InMsec, OutMsec, ColorTableIndex, Comment, Color, ActiveLoop FROM djmdCue
                  WHERE COALESCE(rb_local_deleted, 0) = 0 ORDER BY ContentID, InMsec",
             )
             .map_err(e)?;
         let rows = st
             .query_map([], |r| {
-                let out = if r.get_ref(3)? == rusqlite::types::ValueRef::Null { -1 } else { num(r, 3)? };
-                Ok((text(r, 0)?, num(r, 1)?, num(r, 2)?, out, num(r, 4)?, text(r, 5)?))
+                // NULL is "none" here, not 0 (which is a real end time / pink).
+                let or_none = |i: usize| -> rusqlite::Result<i64> {
+                    if r.get_ref(i)? == rusqlite::types::ValueRef::Null {
+                        Ok(-1)
+                    } else {
+                        num(r, i)
+                    }
+                };
+                Ok(RbCueRow {
+                    content: text(r, 0)?,
+                    cue: RbCue {
+                        kind: num(r, 1)?,
+                        in_ms: num(r, 2)?,
+                        out_ms: or_none(3)?,
+                        color_index: num(r, 4)?,
+                        comment: text(r, 5)?,
+                        color: or_none(6)?,
+                        active: num(r, 7)? != 0,
+                    },
+                })
             })
             .map_err(e)?;
         for row in rows {
-            let (cid, kind, in_ms, out_ms, color_index, comment) = row.map_err(e)?;
-            if let Some(t) = by_id.get_mut(&cid) {
-                t.cues.push(RbCue { kind, in_ms, out_ms, color_index, comment });
+            let RbCueRow { content, cue } = row.map_err(e)?;
+            if let Some(t) = by_id.get_mut(&content) {
+                t.cues.push(cue);
             }
         }
     }

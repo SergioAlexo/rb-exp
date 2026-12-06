@@ -2,7 +2,7 @@
 
 **Export playlists to a rekordbox-compatible USB stick for CDJs and XDJs from the command line, without opening rekordbox.**
 
-rb-exp keeps what you prepared in rekordbox: **hot cues A–H, memory cues, loops, cue colours and names, beat grids (including manual grid edits), waveforms, track colours, ratings and artwork**. Tracks rekordbox has never seen still work: rb-exp generates their beat grid and waveforms from the audio.
+rb-exp keeps what you prepared in rekordbox: **hot cues A–H, memory cues, loops, the Active Loop, hot cue and memory cue colours, cue names, beat grids (including manual grid edits), waveforms, track colours, ratings and artwork**. Tracks rekordbox has never seen still work: rb-exp generates their beat grid and waveforms from the audio.
 
 It works like yt-dlp: one small CLI that does one job well, plus a Rust library (MIT) you can build your own tools on.
 
@@ -53,6 +53,9 @@ rb-exp export E:\ -f "Gigs" --dry-run
 
 # Make the stick match exactly: also delete tracks that are no longer in any exported playlist
 rb-exp export E:\ -f "Gigs" --prune
+
+# Older players that can't play FLAC/ALAC/high-res: put everything on the stick as 320 kbps MP3 (needs ffmpeg)
+rb-exp export E:\ -f "Gigs" --mp3
 ```
 
 | Option | |
@@ -68,6 +71,8 @@ rb-exp export E:\ -f "Gigs" --prune
 | `--no-onelibrary` | skip `exportLibrary.db` |
 | `--no-generate` | skip tracks rekordbox never analysed instead of analysing them |
 | `--prune` | delete unused audio and analysis files from the stick (removable drives only) |
+| `--mp3` | convert every track to 320 kbps MP3 on the stick (needs ffmpeg) |
+| `--ffmpeg FILE` | the ffmpeg for `--mp3`, if it isn't on `PATH` |
 | `--no-rekordbox` | ignore rekordbox's library |
 | `--db FILE` | use a different `master.db` |
 | `-n, --dry-run` | report what would happen, write nothing |
@@ -89,7 +94,8 @@ For scripts and other apps: pass a list of playlists and paths, and rb-exp fills
   "artwork": true,
   "oneLibrary": true,
   "generateAnalysis": true,
-  "prune": false
+  "prune": false,
+  "mp3": false
 }
 ```
 
@@ -129,9 +135,18 @@ The library modules:
 ## How it works
 
 1. **rekordbox's library is read, never written.** `master.db` is decrypted page by page into a temporary copy, which is deleted afterwards. If rekordbox is open while it saves, the read can fail its checks; close rekordbox and run again.
-2. **Hot cues come straight from `djmdCue`.** `Kind` 1–3 = A–C and 5–9 = D–H (4 is not a hot cue), 0 = memory cue, and `OutMsec` > 0 means a loop. Colours map to the nearest of rekordbox's 16 hot cue colours.
+2. **Cues come straight from `djmdCue`.** `Kind` 1–3 = A–C and 5–9 = D–H, 0 = memory cue, 4 = the memory loop set as the track's Active Loop, and `OutMsec` > 0 means a loop. Hot cue colours map to the nearest of rekordbox's 16 hot cue colours; memory cue colours (`Color` 0–7) and the Active Loop go through baken's name markers, since rekordbox's XML has no field for them.
 3. **Beat grids come from rekordbox's own analysis file.** The tempo list is read from the same `PQTZ` section, so the exporter recognises the analysis as matching and copies it unchanged, instead of re-analysing.
 4. **The device files are written by [baken-export](https://github.com/M-Igashi/baken)** (MIT), which reproduces rekordbox's own export byte for byte wherever it can.
+5. **It checks free space before writing anything**, including on Windows, where baken can't read it itself, so a full stick never ends up half written.
+
+## Limits
+
+- **Each export replaces the stick's playlists.** Playlists from an earlier export disappear from the player's menus, though their audio stays. Export everything you want on the stick in one command.
+- Hot cues I–P (rekordbox's 16-cue mode) aren't written yet: baken writes A–H.
+- Smart playlists are skipped, because rekordbox doesn't store their tracks.
+- Cues you change on a player are replaced by rekordbox's on the next export.
+- Exports are checked against baken's own parser and real rekordbox libraries, not on every player model. Test a stick on your own decks before a gig.
 
 ## Credits
 

@@ -10,8 +10,8 @@
 //!
 //! - **Tracks and hot cues come from rekordbox's `master.db`** when the file is
 //!   in rekordbox (read through a decrypted temp copy, never written). Hot cue
-//!   numbering in `djmdCue.Kind` is 1-3 = A-C and 5-9 = D-H (4 is not a hot
-//!   cue), 0 = memory cue; an `OutMsec` > 0 makes it a loop.
+//!   numbering in `djmdCue.Kind` is 1-3 = A-C and 5-9 = D-H, 4 is the Active
+//!   Loop (a memory loop), 0 = memory cue; an `OutMsec` > 0 makes it a loop.
 //! - **The beat grid comes from rekordbox's own analysis file** for the track
 //!   (`djmdContent.AnalysisDataPath`, its `PQTZ`). baken copies that analysis to
 //!   the stick only when the XML's first `TEMPO` matches it, so the TEMPO list
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use baken_core::{CancelToken, Progress};
 use serde::{Deserialize, Serialize};
 
-use crate::rekordbox::{self, norm_path, Library, RbTrack, COLOR_RGB};
+use crate::rekordbox::{self, norm_path, Library, RbCue, RbTrack, COLOR_RGB};
 
 /// One track to export. Only `path` is required: for files rekordbox knows,
 /// its own tags win; the rest is the fallback for files it doesn't.
@@ -91,6 +91,13 @@ pub struct ExportRequest {
     /// A `master.db` other than rekordbox's default one.
     #[serde(default)]
     pub rekordbox_db: Option<PathBuf>,
+    /// Put every track on the stick as a 320 kbps MP3, for older players that
+    /// can't play FLAC, ALAC or high-resolution files. Needs ffmpeg.
+    #[serde(default)]
+    pub mp3: bool,
+    /// The ffmpeg to use for `mp3` (ffprobe is looked for beside it); default: `PATH`.
+    #[serde(default)]
+    pub ffmpeg: Option<PathBuf>,
 }
 
 impl ExportRequest {
@@ -104,6 +111,8 @@ impl ExportRequest {
             prune: false,
             use_rekordbox: true,
             rekordbox_db: None,
+            mp3: false,
+            ffmpeg: None,
         }
     }
 }
@@ -134,12 +143,18 @@ pub struct ExportSummary {
     pub skipped: Vec<SkippedTrack>,
     /// After a real export.
     pub copied: usize,
+    /// Tracks converted to MP3 (with `mp3`).
+    pub transcoded: usize,
     pub kept: usize,
     pub artwork: usize,
     pub pruned: usize,
     pub cancelled: bool,
     pub failures: Vec<SkippedTrack>,
     pub warnings: Vec<String>,
+    /// Bytes the export adds to the stick (new audio, analysis, databases).
+    pub space_needed: u64,
+    /// Free bytes on the stick, when they could be read.
+    pub space_available: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,14 +225,36 @@ fn hot_cue_rgb(index: i64) -> Option<(u8, u8, u8)> {
     MENU.iter().min_by_key(|(code, _)| (code - index).abs()).map(|(_, rgb)| *rgb)
 }
 
-/// `djmdCue.Kind` → XML `Num`: hot cue A-H = 0-7, memory cue = -1, else None.
+/// `djmdCue.Kind` → XML `Num`: hot cue A-H = 0-7, memory cue or the Active
+/// Loop (kind 4) = -1, else None (hot cues I-P, which baken can't write).
 fn hot_cue_num(kind: i64) -> Option<i32> {
     match kind {
-        0 => Some(-1),
+        0 | 4 => Some(-1),
         1..=3 => Some(kind as i32 - 1),
         5..=9 => Some(kind as i32 - 2),
         _ => None,
     }
+}
+
+/// baken's names for rekordbox's eight memory cue colours, in `djmdCue.Color` order.
+const MEMORY_CUE_COLOURS: [&str; 8] = ["pink", "red", "orange", "yellow", "green", "aqua", "blue", "purple"];
+
+/// The XML `Name` for a cue. rekordbox's XML has no field for the Active Loop
+/// or a memory cue's colour, so baken reads them from markers at the start of
+/// the name (`[active] [red] Drop`), as rekordbox can't.
+fn cue_name(c: &RbCue, num: i32, is_loop: bool) -> String {
+    let mut name = String::new();
+    if num < 0 {
+        // The Active Loop is rekordbox's `Kind` 4; `ActiveLoop` marks it too.
+        if is_loop && (c.kind == 4 || c.active) {
+            name.push_str("[active] ");
+        }
+        if let Some(colour) = usize::try_from(c.color).ok().and_then(|i| MEMORY_CUE_COLOURS.get(i)) {
+            name.push_str(&format!("[{colour}] "));
+        }
+    }
+    name.push_str(&c.comment);
+    name
 }
 
 fn esc(s: &str) -> String {
@@ -331,7 +368,7 @@ pub fn build_xml(req: &ExportRequest, lib: &Library, share: Option<&Path>) -> Co
                 let is_loop = c.out_ms > c.in_ms && c.out_ms > 0;
                 let mut m = format!(
                     "      <POSITION_MARK Name=\"{}\" Type=\"{}\" Start=\"{:.3}\"",
-                    esc(&c.comment),
+                    esc(&cue_name(c, num, is_loop)),
                     if is_loop { 4 } else { 0 },
                     c.in_ms as f64 / 1000.0
                 );
@@ -474,6 +511,9 @@ pub fn prepare(req: &ExportRequest) -> Result<Prepared, String> {
         return Err("The chosen playlists have no tracks".into());
     }
     let device = check_device(req)?;
+    if req.mp3 {
+        check_ffmpeg(req.ffmpeg.as_deref())?;
+    }
     let mut warnings = Vec::new();
     let lib = load_library(req, &mut warnings);
     let share = rekordbox::share_dir();
@@ -490,7 +530,7 @@ pub fn prepare(req: &ExportRequest) -> Result<Prepared, String> {
         // Leave the player's own My Settings alone.
         no_settings: true,
         device_name: None,
-        cdjsafe: false,
+        cdjsafe: req.mp3,
         generate_analysis: req.generate_analysis,
         prune: req.prune,
         onelibrary: req.one_library,
@@ -499,6 +539,36 @@ pub fn prepare(req: &ExportRequest) -> Result<Prepared, String> {
         browse: None,
     };
     Ok(Prepared { _xml_file: TempFile(path), options, xml, warnings })
+}
+
+/// Points baken at `ffmpeg` (and the ffprobe beside it) and checks it runs.
+fn check_ffmpeg(ffmpeg: Option<&Path>) -> Result<(), String> {
+    if let Some(ff) = ffmpeg {
+        let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        let probe = ff.with_file_name(probe_name);
+        let ffprobe = if probe.is_file() { probe } else { PathBuf::from(probe_name) };
+        baken_core::set_tools(baken_core::Tools { ffmpeg: ff.to_path_buf(), ffprobe });
+    }
+    baken_core::check_ffmpeg().map_err(|e| format!("MP3 mode needs ffmpeg ({e}). Install it, or give its path."))
+}
+
+/// baken's plan, plus the free-space check it skips on Windows: a stick that
+/// fills up halfway leaves a half-written library.
+fn plan_checked(p: &Prepared) -> Result<baken_export::Plan, String> {
+    let plan = baken_export::plan(&p.options).map_err(|e| e.to_string())?;
+    if plan.space_available.is_none() {
+        if let Some(free) = crate::drive::free_space(&p.options.device) {
+            if plan.space_needed > free {
+                return Err(format!(
+                    "Not enough space on {}: the export needs {} more and {} is free",
+                    p.options.device.display(),
+                    crate::drive::human_size(plan.space_needed),
+                    crate::drive::human_size(free)
+                ));
+            }
+        }
+    }
+    Ok(plan)
 }
 
 fn summarize(plan: &baken_export::Plan, p: &Prepared) -> ExportSummary {
@@ -515,6 +585,8 @@ fn summarize(plan: &baken_export::Plan, p: &Prepared) -> ExportSummary {
             .map(|s| SkippedTrack { name: s.name.clone(), reason: s.reason.to_string() })
             .collect(),
         warnings: p.warnings.clone(),
+        space_needed: plan.space_needed,
+        space_available: plan.space_available.or_else(|| crate::drive::free_space(&p.options.device)),
         ..Default::default()
     }
 }
@@ -522,7 +594,7 @@ fn summarize(plan: &baken_export::Plan, p: &Prepared) -> ExportSummary {
 /// Checks everything and reports what the export would do; writes nothing to the device.
 pub fn preview(req: &ExportRequest) -> Result<ExportSummary, String> {
     let p = prepare(req)?;
-    let plan = baken_export::plan(&p.options).map_err(|e| e.to_string())?;
+    let plan = plan_checked(&p)?;
     Ok(summarize(&plan, &p))
 }
 
@@ -530,16 +602,23 @@ pub fn preview(req: &ExportRequest) -> Result<ExportSummary, String> {
 /// between files (the summary then says `cancelled`).
 pub fn run(req: &ExportRequest, progress: &dyn Progress, cancel: &CancelToken) -> Result<ExportSummary, String> {
     let p = prepare(req)?;
-    let plan = baken_export::plan(&p.options).map_err(|e| e.to_string())?;
+    let plan = plan_checked(&p)?;
     let mut summary = summarize(&plan, &p);
     let report = baken_export::export(&plan, progress, cancel).map_err(|e| e.to_string())?;
     summary.copied = report.copied;
+    summary.transcoded = report.transcoded;
     summary.kept = report.kept;
     summary.artwork = report.artwork;
     summary.pruned = report.pruned;
     summary.cancelled = report.cancelled;
     summary.failures =
         report.failures.iter().map(|f| SkippedTrack { name: f.name.clone(), reason: f.message.clone() }).collect();
+    summary.warnings.extend(report.unfinished.iter().cloned());
+    if report.prune_skipped {
+        summary
+            .warnings
+            .push("Old tracks were not removed from the stick, because some tracks failed or are missing".into());
+    }
     if let Some(e) = &report.onelibrary_error {
         summary.warnings.push(format!("OneLibrary (CDJ-3000X / XDJ-AZ / OPUS-QUAD) wasn't written: {e}"));
     }
@@ -549,7 +628,6 @@ pub fn run(req: &ExportRequest, progress: &dyn Progress, cancel: &CancelToken) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rekordbox::RbCue;
 
     /// Real export of a small playlist from this computer's rekordbox into a
     /// folder (never a drive), read-only on rekordbox:
@@ -575,7 +653,8 @@ mod tests {
         assert_eq!(hot_cue_num(0), Some(-1));
         assert_eq!(hot_cue_num(1), Some(0));
         assert_eq!(hot_cue_num(3), Some(2));
-        assert_eq!(hot_cue_num(4), None);
+        assert_eq!(hot_cue_num(4), Some(-1));
+        assert_eq!(hot_cue_num(10), None);
         assert_eq!(hot_cue_num(5), Some(3));
         assert_eq!(hot_cue_num(9), Some(7));
     }
@@ -649,8 +728,33 @@ mod tests {
                 title: "Song".into(),
                 rating: 4,
                 cues: vec![
-                    RbCue { kind: 1, in_ms: 61022, out_ms: -1, color_index: 0x2a, comment: "Drop".into() },
-                    RbCue { kind: 0, in_ms: 70, out_ms: 8581, color_index: 0, comment: String::new() },
+                    RbCue {
+                        kind: 1,
+                        in_ms: 61022,
+                        out_ms: -1,
+                        color_index: 0x2a,
+                        color: -1,
+                        active: false,
+                        comment: "Drop".into(),
+                    },
+                    RbCue {
+                        kind: 0,
+                        in_ms: 70,
+                        out_ms: 8581,
+                        color_index: 0,
+                        color: 1,
+                        active: false,
+                        comment: String::new(),
+                    },
+                    RbCue {
+                        kind: 4,
+                        in_ms: 30000,
+                        out_ms: 37500,
+                        color_index: 0,
+                        color: -1,
+                        active: false,
+                        comment: "Build".into(),
+                    },
                 ],
                 ..Default::default()
             },
@@ -662,12 +766,16 @@ mod tests {
         let t = &parsed.tracks[0];
         assert_eq!(t.location.replace('\\', "/"), "C:/Music/A & B.mp3");
         assert_eq!(t.rating, 204);
-        assert_eq!(t.cues.len(), 2);
+        assert_eq!(t.cues.len(), 3);
         let hot = t.cues.iter().find(|c| c.num == 0).unwrap();
         assert!((hot.start - 61.022).abs() < 1e-6);
         assert_eq!(hot.rgb, Some((230, 40, 40)));
-        let lp = t.cues.iter().find(|c| c.num == -1).unwrap();
-        assert_eq!(lp.kind, 4);
+        // The memory loop keeps its colour (rekordbox `Color` 1 = red, baken's 2nd).
+        let lp = t.cues.iter().find(|c| c.num == -1 && c.start < 1.0).unwrap();
+        assert_eq!((lp.kind, lp.colour, lp.marked), (4, Some(2), false));
+        // Kind 4 becomes the Active Loop, its name without the marker.
+        let active = baken_export::collection::active_loop(&t.cues).expect("an active loop");
+        assert_eq!((active.start, active.end, active.name.as_str()), (30.0, Some(37.5), "Build"));
         let names: Vec<&str> = parsed.playlists.iter().map(|p| p.path.as_str()).collect();
         assert!(names.iter().any(|p| p.ends_with("Warm-up")), "{names:?}");
         let warm = parsed.playlists.iter().find(|p| p.name == "Warm-up").unwrap();

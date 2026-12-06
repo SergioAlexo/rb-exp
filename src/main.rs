@@ -81,6 +81,13 @@ struct ExportArgs {
     /// Delete audio and analysis on the stick that this export doesn't use (removable drives only).
     #[arg(long)]
     prune: bool,
+    /// Put every track on the stick as a 320 kbps MP3, for older players that can't
+    /// play FLAC, ALAC or high-resolution files. Needs ffmpeg.
+    #[arg(long)]
+    mp3: bool,
+    /// The ffmpeg to use with --mp3 (default: the one on PATH).
+    #[arg(long, value_name = "FILE")]
+    ffmpeg: Option<PathBuf>,
     /// Ignore rekordbox's library (no hot cues or rekordbox grids).
     #[arg(long)]
     no_rekordbox: bool,
@@ -255,6 +262,10 @@ fn build_request(a: &ExportArgs, warnings: &mut Vec<String>) -> Result<ExportReq
     req.generate_analysis &= !a.no_generate;
     req.prune |= a.prune;
     req.use_rekordbox &= !a.no_rekordbox;
+    req.mp3 |= a.mp3;
+    if a.ffmpeg.is_some() {
+        req.ffmpeg = a.ffmpeg.clone();
+    }
     if a.db.is_some() {
         req.rekordbox_db = a.db.clone();
     }
@@ -330,8 +341,13 @@ fn print_summary(s: &ExportSummary, dry_run: bool) {
         "  in rekordbox: {}  with rekordbox analysis: {}  generated: {}  hot cues: {}",
         s.in_rekordbox, s.with_rekordbox_analysis, s.generated, s.hot_cues
     );
+    let free = s.space_available.map(|f| format!(", {} free", rb_exp::drive::human_size(f))).unwrap_or_default();
+    println!("  space needed: {}{free}", rb_exp::drive::human_size(s.space_needed));
     if !dry_run {
-        println!("  copied: {}  already there: {}  artwork: {}  pruned: {}", s.copied, s.kept, s.artwork, s.pruned);
+        println!(
+            "  copied: {}  converted to MP3: {}  already there: {}  artwork: {}  pruned: {}",
+            s.copied, s.transcoded, s.kept, s.artwork, s.pruned
+        );
     }
     for k in &s.skipped {
         println!("  skipped {}: {}", k.name, k.reason);
