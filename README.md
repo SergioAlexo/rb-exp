@@ -73,6 +73,11 @@ rb-exp export E:\ -f "Gigs" --mp3
 | `--prune` | delete unused audio and analysis files from the stick (removable drives only) |
 | `--mp3` | convert every track to 320 kbps MP3 on the stick (needs ffmpeg) |
 | `--ffmpeg FILE` | the ffmpeg for `--mp3`, if it isn't on `PATH` |
+| `--settings` | write the player and mixer settings as set in rekordbox's preferences |
+| `--set KEY=VALUE` | change one setting, e.g. `waveform-color=rgb` (implies `--settings`, repeatable) |
+| `--factory-defaults` | with `--settings`/`--set`: start from the players' factory defaults |
+| `--categories LIST` | the categories the players' browse menu lists, in order |
+| `--sort LIST` | the keys the players offer for sorting, in order |
 | `--no-rekordbox` | ignore rekordbox's library |
 | `--db FILE` | use a different `master.db` |
 | `-n, --dry-run` | report what would happen, write nothing |
@@ -80,6 +85,23 @@ rb-exp export E:\ -f "Gigs" --mp3
 | `--json` | one JSON object per line: `progress` events, then a `summary` |
 
 Exit codes: `0` ok, `1` error, `3` some tracks failed to copy, `130` cancelled with Ctrl-C (run the same command again to finish).
+
+### Player, mixer and browse settings
+
+A stick can carry the settings the players and mixer load from it: locks, waveform colour and position, key notation, quantize, auto cue, tempo range, fader curves, brightness, and more. `rb-exp settings` lists every one, its values, and what rekordbox has it set to now.
+
+```sh
+# Take your rekordbox preferences (Preferences > DJ System) to the stick
+rb-exp export E:\ -f "Gigs" --settings
+
+# ...with a few changes
+rb-exp export E:\ -f "Gigs" --set waveform-color=3band --set eject-lock=lock --set crossfader-curve=constant-power
+
+# What the players' browse menus show, and in what order
+rb-exp export E:\ -f "Gigs" --categories "Playlist,Artist,BPM,Key,Search" --sort "Default,BPM,Key"
+```
+
+Without `--settings` or `--set`, the stick keeps whatever settings it already has. A settings file that a player saved to the stick is kept rather than replaced, and the summary says so.
 
 ### JSON request
 
@@ -95,7 +117,9 @@ For scripts and other apps: pass a list of playlists and paths, and rb-exp fills
   "oneLibrary": true,
   "generateAnalysis": true,
   "prune": false,
-  "mp3": false
+  "mp3": false,
+  "settings": { "values": { "waveform-color": "rgb", "eject-lock": "lock" } },
+  "browse": { "categories": ["Playlist", "Artist", "BPM"], "sort": ["Default", "BPM"] }
 }
 ```
 
@@ -129,6 +153,7 @@ The library modules:
 
 - `export`: export requests, the generated `collection.xml`, `preview` and `run`, with progress reporting and cancel
 - `rekordbox`: read-only access to rekordbox 6/7's encrypted `master.db` (tracks, cues, playlists)
+- `settings`: the players' and mixer's My Settings (`MYSETTING.DAT`, `MYSETTING2.DAT`, `DJMMYSETTING.DAT`, `DEVSETTING.DAT`) and the browse menus, with a table of every setting for building your own UI
 - `sqlcipher`: a pure-Rust SQLCipher 4 decryptor (no OpenSSL), with every page's HMAC verified
 - `tags` (feature `tags`): playlists from M3U files and folders, with tags read from the files
 
@@ -151,6 +176,7 @@ The library modules:
 ## Credits
 
 - [baken](https://github.com/M-Igashi/baken) by M-Igashi: the device format writer
+- [pyrekordbox](https://github.com/dylanljones/pyrekordbox) and [rekordcrate](https://github.com/holzhaus/rekordcrate): their documentation of the My Settings format
 - Extracted from [Media Fetch](https://github.com/sergioalexo/music-tag-cleaner), a music tagging app for DJs
 
 ## Disclaimer

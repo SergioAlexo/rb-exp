@@ -98,6 +98,13 @@ pub struct ExportRequest {
     /// The ffmpeg to use for `mp3` (ffprobe is looked for beside it); default: `PATH`.
     #[serde(default)]
     pub ffmpeg: Option<PathBuf>,
+    /// Write the players' and mixer's settings (locks, waveform colour, fader
+    /// curves...). `None` leaves the stick's own settings alone.
+    #[serde(default)]
+    pub settings: Option<crate::settings::PlayerSettings>,
+    /// The categories and sort keys the players' browse menus show.
+    #[serde(default)]
+    pub browse: Option<crate::settings::BrowseMenus>,
 }
 
 impl ExportRequest {
@@ -113,6 +120,8 @@ impl ExportRequest {
             rekordbox_db: None,
             mp3: false,
             ffmpeg: None,
+            settings: None,
+            browse: None,
         }
     }
 }
@@ -485,9 +494,23 @@ impl Drop for TempFile {
     }
 }
 
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_path(what: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    std::env::temp_dir().join(format!("rb-exp-{}-{nanos}-{what}", std::process::id()))
+}
+
 /// A checked request, ready for baken: its XML lives as long as this does.
 pub struct Prepared {
     _xml_file: TempFile,
+    _settings_dir: Option<TempDir>,
+    _browse_file: Option<TempFile>,
     pub options: baken_export::Options,
     pub xml: CollectionXml,
     pub warnings: Vec<String>,
@@ -518,17 +541,34 @@ pub fn prepare(req: &ExportRequest) -> Result<Prepared, String> {
     let lib = load_library(req, &mut warnings);
     let share = rekordbox::share_dir();
     let xml = build_xml(req, &lib, share.as_deref());
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("rb-exp-{}-{nanos}.xml", std::process::id()));
+    let path = temp_path("collection.xml");
     std::fs::write(&path, &xml.xml).map_err(|e| format!("Could not write the export list: {e}"))?;
+    let xml_file = TempFile(path.clone());
+    let settings_dir = match &req.settings {
+        Some(s) => {
+            let dir = TempDir(temp_path("settings"));
+            std::fs::create_dir_all(&dir.0).map_err(|e| format!("Could not prepare the settings: {e}"))?;
+            warnings.extend(crate::settings::write(s, &dir.0)?);
+            Some(dir)
+        }
+        None => None,
+    };
+    let browse_file = match req.browse.as_ref().filter(|b| !b.is_empty()) {
+        Some(b) => {
+            let f = TempFile(temp_path("browse.json"));
+            std::fs::write(&f.0, b.to_json()?).map_err(|e| format!("Could not prepare the browse menus: {e}"))?;
+            Some(f)
+        }
+        None => None,
+    };
     let options = baken_export::Options {
         xml: path.clone(),
         device,
         playlists: Vec::new(),
         anlz_roots: Vec::new(),
-        settings_dir: None,
-        // Leave the player's own My Settings alone.
-        no_settings: true,
+        settings_dir: settings_dir.as_ref().map(|d| d.0.clone()),
+        // Without settings asked for, leave the stick's own My Settings alone.
+        no_settings: settings_dir.is_none(),
         device_name: None,
         cdjsafe: req.mp3,
         generate_analysis: req.generate_analysis,
@@ -536,9 +576,9 @@ pub fn prepare(req: &ExportRequest) -> Result<Prepared, String> {
         onelibrary: req.one_library,
         artwork: req.artwork,
         my_tags: None,
-        browse: None,
+        browse: browse_file.as_ref().map(|f| f.0.clone()),
     };
-    Ok(Prepared { _xml_file: TempFile(path), options, xml, warnings })
+    Ok(Prepared { _xml_file: xml_file, _settings_dir: settings_dir, _browse_file: browse_file, options, xml, warnings })
 }
 
 /// Points baken at `ffmpeg` (and the ffprobe beside it) and checks it runs.
@@ -584,7 +624,19 @@ fn summarize(plan: &baken_export::Plan, p: &Prepared) -> ExportSummary {
             .iter()
             .map(|s| SkippedTrack { name: s.name.clone(), reason: s.reason.to_string() })
             .collect(),
-        warnings: p.warnings.clone(),
+        warnings: p
+            .warnings
+            .iter()
+            .cloned()
+            .chain(plan.settings_kept.iter().map(|k| {
+                format!(
+                    "{} on the stick was saved by a {} ({}), so it was kept instead of the chosen settings",
+                    k.file,
+                    k.model.trim(),
+                    k.version.trim()
+                )
+            }))
+            .collect(),
         space_needed: plan.space_needed,
         space_available: plan.space_available.or_else(|| crate::drive::free_space(&p.options.device)),
         ..Default::default()

@@ -37,6 +37,14 @@ enum Command {
     },
     /// Export playlists to a USB stick (or any folder).
     Export(ExportArgs),
+    /// List the player, display and mixer settings an export can write
+    /// (--set KEY=VALUE), the browse menu names (--categories, --sort), and
+    /// what rekordbox has them set to now.
+    Settings {
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -88,6 +96,22 @@ struct ExportArgs {
     /// The ffmpeg to use with --mp3 (default: the one on PATH).
     #[arg(long, value_name = "FILE")]
     ffmpeg: Option<PathBuf>,
+    /// Write the players' and mixer's settings, as set in rekordbox's preferences.
+    #[arg(long)]
+    settings: bool,
+    /// Change one setting, e.g. --set waveform-color=rgb --set eject-lock=lock
+    /// (implies --settings; see `rb-exp settings`). Repeatable.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    set: Vec<String>,
+    /// With --settings/--set: start from the players' factory defaults instead of rekordbox's.
+    #[arg(long)]
+    factory_defaults: bool,
+    /// The categories the players' browse menu lists, in order, e.g. "Artist,Album,BPM,Key,Playlist".
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    categories: Option<Vec<String>>,
+    /// The keys the players offer for sorting, in order, e.g. "Default,Alphabet,BPM,Key".
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    sort: Option<Vec<String>>,
     /// Ignore rekordbox's library (no hot cues or rekordbox grids).
     #[arg(long)]
     no_rekordbox: bool,
@@ -108,11 +132,16 @@ struct ExportArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let json =
-        matches!(&cli.command, Command::List { json: true, .. } | Command::Export(ExportArgs { json: true, .. }));
+    let json = matches!(
+        &cli.command,
+        Command::List { json: true, .. }
+            | Command::Export(ExportArgs { json: true, .. })
+            | Command::Settings { json: true }
+    );
     let res = match cli.command {
         Command::List { db, json } => list(db, json),
         Command::Export(a) => run_export(a),
+        Command::Settings { json } => show_settings(json),
     };
     match res {
         Ok(code) => code,
@@ -266,6 +295,25 @@ fn build_request(a: &ExportArgs, warnings: &mut Vec<String>) -> Result<ExportReq
     if a.ffmpeg.is_some() {
         req.ffmpeg = a.ffmpeg.clone();
     }
+    if a.settings || !a.set.is_empty() || a.factory_defaults {
+        let s = req.settings.get_or_insert_with(Default::default);
+        s.factory_defaults |= a.factory_defaults;
+        for kv in &a.set {
+            let (k, v) = kv.split_once('=').ok_or_else(|| format!("--set {kv}: write it as KEY=VALUE"))?;
+            s.values.insert(k.trim().to_string(), v.trim().to_string());
+        }
+        s.check()?;
+    }
+    if a.categories.is_some() || a.sort.is_some() {
+        let b = req.browse.get_or_insert_with(Default::default);
+        if a.categories.is_some() {
+            b.categories = a.categories.clone();
+        }
+        if a.sort.is_some() {
+            b.sort = a.sort.clone();
+        }
+        b.to_json()?;
+    }
     if a.db.is_some() {
         req.rekordbox_db = a.db.clone();
     }
@@ -329,6 +377,45 @@ fn run_export(a: ExportArgs) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn show_settings(json: bool) -> Result<ExitCode, String> {
+    use rb_exp::settings::{browse_names, rekordbox_values, Group, SETTINGS};
+    let current = rekordbox_values();
+    let (categories, sorts) = browse_names();
+    if json {
+        let rows: Vec<_> = SETTINGS
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "key": s.key, "label": s.label, "group": s.group, "default": s.default,
+                    "rekordbox": current.as_ref().and_then(|c| c.get(s.key)),
+                    "values": s.values.iter().map(|v| serde_json::json!({ "value": v.0, "label": v.1 })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let out = serde_json::json!({ "settings": rows, "categories": categories, "sort": sorts });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return Ok(ExitCode::SUCCESS);
+    }
+    for (group, title) in [(Group::Player, "Player"), (Group::Display, "Display"), (Group::Mixer, "Mixer")] {
+        println!("{title}:");
+        for s in SETTINGS.iter().filter(|s| s.group == group) {
+            let now =
+                current.as_ref().and_then(|c| c.get(s.key)).map(|v| format!("  [rekordbox: {v}]")).unwrap_or_default();
+            println!("  {:<28} {}  (default {}){now}", s.key, s.value_keys().join(" | "), s.default);
+        }
+        println!();
+    }
+    println!("Browse categories (--categories): {}", categories.join(", "));
+    println!("Sort keys (--sort): {}", sorts.join(", "));
+    if current.is_none() {
+        println!(
+            "
+rekordbox's own settings weren't found on this computer; exports start from the factory defaults."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_summary(s: &ExportSummary, dry_run: bool) {

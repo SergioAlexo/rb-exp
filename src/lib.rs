@@ -21,6 +21,7 @@
 //! - [`export`]: the request, the collection XML and the export itself.
 //! - [`rekordbox`]: read-only access to rekordbox 6/7's encrypted `master.db`
 //!   (tracks, cues, playlists).
+//! - [`settings`]: the players' and mixer's My Settings and the browse menus.
 //! - [`sqlcipher`]: the pure-Rust SQLCipher 4 decryptor underneath.
 //! - [`tags`] (feature `tags`): playlists from M3U files and folders.
 //!
@@ -32,6 +33,7 @@
 pub mod drive;
 pub mod export;
 pub mod rekordbox;
+pub mod settings;
 pub mod sqlcipher;
 #[cfg(feature = "tags")]
 pub mod tags;
