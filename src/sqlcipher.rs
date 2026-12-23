@@ -19,9 +19,9 @@
 //! while we copy) or a different SQLCipher version is an error, never silent
 //! garbage.
 
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
@@ -37,6 +37,10 @@ const HMAC_LEN: usize = 64;
 const RESERVE: usize = IV_LEN + HMAC_LEN;
 const KDF_ITER: u32 = 256_000;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// SQLite's write-ahead-log file: a 32-byte header, then frames of a 24-byte header and one page.
+const WAL_HEADER_LEN: usize = 32;
+const WAL_FRAME_LEN: usize = 24 + PAGE_SIZE;
+const WAL_MAGICS: [u32; 2] = [0x377f_0682, 0x377f_0683];
 
 /// The key every Rekordbox 6/7 install uses. It is a published constant (the
 /// MIT-licensed `pyrekordbox` project documents it) and is the same on every
@@ -94,10 +98,50 @@ fn decrypt_page(keys: &Keys, page: &[u8], pgno: u32, out: &mut [u8]) -> Result<(
     Ok(())
 }
 
-/// Decrypts `src` (read-only) into a plain SQLite file at `dst`. Returns the
-/// number of pages written. The WAL flag in the header is reset because the
-/// copy has no `-wal` beside it.
+/// What [`decrypt_database_with_wal`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DecryptSummary {
+    /// Pages in the plain file that was written (after any WAL growth).
+    pub pages: u32,
+    /// Committed WAL transactions that were applied on top of the main file.
+    pub wal_transactions: u32,
+    /// Frames in those transactions.
+    pub wal_frames: u32,
+}
+
+/// Decrypts `src` (read-only) into a plain SQLite file at `dst`, applying the
+/// committed frames of `<src>-wal` when that file exists (see
+/// [`decrypt_database_with_wal`]). Returns the number of pages written. The WAL
+/// flag in the header is reset because the copy has no `-wal` beside it.
 pub fn decrypt_database(src: &Path, dst: &Path, passphrase: &str) -> Result<u32, String> {
+    let mut wal = src.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let wal = wal.is_file().then_some(wal);
+    decrypt_database_with_wal(src, wal.as_deref(), dst, passphrase).map(|s| s.pages)
+}
+
+/// Like [`decrypt_database`], with the write-ahead log named explicitly (`None`
+/// ignores any `-wal`, which is what the main file alone gives).
+///
+/// The log is replayed the way SQLite does: frames count while they carry the
+/// log header's salts, a transaction counts once a frame with a non-zero
+/// database size ("commit frame") ends it, and everything after the last commit
+/// frame is dropped, as is an incomplete frame at the end of the file. Every
+/// frame is checked against its HMAC like a page of the main file. A damaged
+/// frame after the last commit is treated as an uncommitted tail (rekordbox may
+/// be writing right now); a damaged frame that a later commit depends on is an
+/// error, never silent garbage.
+///
+/// Not checked: the checksums SQLite keeps in the WAL headers. The per-page HMAC
+/// covers the page contents and its number; the salts and the commit size in the
+/// frame header are not authenticated, which is fine for a local file.
+pub fn decrypt_database_with_wal(
+    src: &Path,
+    wal: Option<&Path>,
+    dst: &Path,
+    passphrase: &str,
+) -> Result<DecryptSummary, String> {
     let f = File::open(src).map_err(|e| format!("Couldn't open {}: {e}", src.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
     if len < PAGE_SIZE || !len.is_multiple_of(PAGE_SIZE) {
@@ -129,7 +173,87 @@ pub fn decrypt_database(src: &Path, dst: &Path, passphrase: &str) -> Result<u32,
         w.write_all(&out).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())?;
-    Ok(pages)
+    drop(w);
+
+    let mut summary = DecryptSummary { pages, ..DecryptSummary::default() };
+    if let Some(wal) = wal {
+        let bytes = std::fs::read(wal).map_err(|e| format!("Couldn't read {}: {e}", wal.display()))?;
+        replay_wal(&keys, &bytes, dst, &mut summary)?;
+    }
+    Ok(summary)
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Applies the committed transactions of the encrypted log `wal` to the plain
+/// database at `dst`.
+fn replay_wal(keys: &Keys, wal: &[u8], dst: &Path, summary: &mut DecryptSummary) -> Result<(), String> {
+    if wal.len() < WAL_HEADER_LEN {
+        return Ok(()); // empty, or only the start of a header: nothing committed
+    }
+    if !WAL_MAGICS.contains(&be32(&wal[0..4])) {
+        return Err("The -wal file isn't a SQLite write-ahead log".into());
+    }
+    if be32(&wal[8..12]) as usize != PAGE_SIZE {
+        return Err("The -wal file doesn't use 4096-byte pages".into());
+    }
+    let salts = &wal[16..24];
+    // chunks_exact drops an incomplete frame at the end.
+    let frames: Vec<&[u8]> =
+        wal[WAL_HEADER_LEN..].chunks_exact(WAL_FRAME_LEN).take_while(|f| &f[8..16] == salts).collect();
+
+    let mut file: Option<File> = None;
+    let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut out = vec![0u8; PAGE_SIZE];
+    for (i, frame) in frames.iter().enumerate() {
+        let pgno = be32(&frame[0..4]);
+        let db_size = be32(&frame[4..8]);
+        let decrypted = if pgno == 0 {
+            Err("it names page 0".to_string())
+        } else {
+            decrypt_page(keys, &frame[24..], pgno, &mut out)
+        };
+        if let Err(e) = decrypted {
+            if frames[i + 1..].iter().any(|f| be32(&f[4..8]) != 0) {
+                return Err(format!("WAL frame {} is damaged ({e}) and a later transaction depends on it", i + 1));
+            }
+            break; // uncommitted tail, possibly being written right now
+        }
+        pending.push((pgno, out.clone()));
+        if db_size == 0 {
+            continue;
+        }
+        let f = match file.as_mut() {
+            Some(f) => f,
+            None => file.insert(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(dst)
+                    .map_err(|e| format!("Couldn't reopen {}: {e}", dst.display()))?,
+            ),
+        };
+        for (pgno, page) in pending.drain(..) {
+            if pgno > db_size {
+                continue; // beyond the database's size at this commit
+            }
+            f.seek(SeekFrom::Start((pgno as u64 - 1) * PAGE_SIZE as u64)).map_err(|e| e.to_string())?;
+            f.write_all(&page).map_err(|e| e.to_string())?;
+            summary.wal_frames += 1;
+        }
+        f.set_len(db_size as u64 * PAGE_SIZE as u64).map_err(|e| e.to_string())?;
+        summary.wal_transactions += 1;
+        summary.pages = db_size;
+    }
+    if let Some(f) = file.as_mut() {
+        // A page 1 from the log carries the WAL format flags.
+        f.seek(SeekFrom::Start(18)).map_err(|e| e.to_string())?;
+        f.write_all(&[1, 1]).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// A fresh random 16-byte SQLCipher salt (only for databases that have none;
@@ -399,6 +523,208 @@ pub(crate) mod tests {
         assert_eq!(n1, n2);
         assert_eq!(ic2, "ok");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- write-ahead log -------------------------------------------------
+
+    const SALTS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn wal_header(salts: [u8; 8]) -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(&WAL_MAGICS[0].to_be_bytes());
+        h.extend_from_slice(&3_007_000u32.to_be_bytes());
+        h.extend_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+        h.extend_from_slice(&0u32.to_be_bytes()); // checkpoint sequence
+        h.extend_from_slice(&salts);
+        h.extend_from_slice(&[0u8; 8]); // checksum (not checked)
+        h
+    }
+
+    fn wal_frame(keys: &Keys, db_salt: &[u8; 16], plain: &[u8], pgno: u32, commit: u32, salts: [u8; 8]) -> Vec<u8> {
+        let mut enc = vec![0u8; PAGE_SIZE];
+        encrypt_page(keys, plain, pgno, db_salt, &mut enc).unwrap();
+        let mut f = Vec::new();
+        f.extend_from_slice(&pgno.to_be_bytes());
+        f.extend_from_slice(&commit.to_be_bytes());
+        f.extend_from_slice(&salts);
+        f.extend_from_slice(&[0u8; 8]);
+        f.extend_from_slice(&enc);
+        f
+    }
+
+    /// One transaction: a frame for every page of `new` that differs from
+    /// `old`; the last carries the commit (the database size in pages) unless
+    /// `commit` is false.
+    fn txn(keys: &Keys, salt: &[u8; 16], old: &[u8], new: &[u8], commit: bool, salts: [u8; 8]) -> Vec<u8> {
+        let pages = (new.len() / PAGE_SIZE) as u32;
+        let range = |p: u32| (p as usize - 1) * PAGE_SIZE..p as usize * PAGE_SIZE;
+        let changed: Vec<u32> = (1..=pages).filter(|&p| old.get(range(p)) != Some(&new[range(p)])).collect();
+        assert!(!changed.is_empty());
+        let mut out = Vec::new();
+        for (i, &p) in changed.iter().enumerate() {
+            let last = commit && i + 1 == changed.len();
+            out.extend(wal_frame(keys, salt, &new[range(p)], p, if last { pages } else { 0 }, salts));
+        }
+        out
+    }
+
+    fn add_rows(path: &Path, from: i64, n: i64) {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch(&format!(
+            "BEGIN; WITH RECURSIVE n(i) AS (SELECT {from} UNION ALL SELECT i+1 FROM n WHERE i<{})
+             INSERT INTO t SELECT i, 'row ' || i || ' ' || hex(randomblob(40)) FROM n; COMMIT;",
+            from + n - 1
+        ))
+        .unwrap();
+        let _ = c.close();
+        assert_eq!(std::fs::read(path).unwrap()[20] as usize, RESERVE);
+    }
+
+    struct Fx {
+        dir: PathBuf,
+        salt: [u8; 16],
+        keys: Keys,
+        v1: Vec<u8>,
+        v2: Vec<u8>,
+        v3: Vec<u8>,
+        enc: PathBuf,
+    }
+
+    /// An encrypted database holding `v1` (800 rows), plus the plain bytes of
+    /// two later versions (`v2` = 300 more rows, `v3` = 300 more again).
+    fn fixture(name: &str) -> Fx {
+        let dir = scratch(name);
+        let p1 = dir.join("v1.db");
+        make_plain(&p1, 800);
+        let (p2, p3) = (dir.join("v2.db"), dir.join("v3.db"));
+        std::fs::copy(&p1, &p2).unwrap();
+        add_rows(&p2, 801, 300);
+        std::fs::copy(&p2, &p3).unwrap();
+        add_rows(&p3, 1101, 300);
+        let salt = [0xA5u8; 16];
+        let enc = dir.join("lib.db");
+        encrypt_database(&p1, &enc, "secret", salt).unwrap();
+        let rd = |p: &Path| std::fs::read(p).unwrap();
+        Fx { keys: derive_keys(b"secret", &salt), salt, v1: rd(&p1), v2: rd(&p2), v3: rd(&p3), enc, dir }
+    }
+
+    /// Writes `wal` beside the database and decrypts through the default path.
+    fn decrypt_with_wal(fx: &Fx, wal: &[u8]) -> Result<Vec<u8>, String> {
+        let mut w = fx.enc.as_os_str().to_owned();
+        w.push("-wal");
+        std::fs::write(&w, wal).unwrap();
+        let out = fx.dir.join("out.db");
+        decrypt_database(&fx.enc, &out, "secret")?;
+        Ok(std::fs::read(&out).unwrap())
+    }
+
+    fn assert_opens(bytes: &[u8], dir: &Path, rows: i64) {
+        let p = dir.join("check.db");
+        std::fs::write(&p, bytes).unwrap();
+        let c = rusqlite::Connection::open(&p).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), rows);
+        assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+    }
+
+    #[test]
+    fn committed_wal_frames_are_applied_and_the_file_grows() {
+        let fx = fixture("wal-basic");
+        assert!(fx.v2.len() > fx.v1.len(), "the transaction must add pages");
+        let mut wal = wal_header(SALTS);
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v1, &fx.v2, true, SALTS));
+        let got = decrypt_with_wal(&fx, &wal).unwrap();
+        assert_eq!(got, fx.v2);
+        assert_opens(&got, &fx.dir, 1100);
+        // Without the log you get the main file as before.
+        let out = fx.dir.join("main-only.db");
+        let s = decrypt_database_with_wal(&fx.enc, None, &out, "secret").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), fx.v1);
+        assert_eq!(s, DecryptSummary { pages: (fx.v1.len() / PAGE_SIZE) as u32, ..Default::default() });
+        // The summary says what was applied.
+        let walp = fx.dir.join("explicit.wal");
+        std::fs::write(&walp, &wal).unwrap();
+        let s = decrypt_database_with_wal(&fx.enc, Some(&walp), &out, "secret").unwrap();
+        assert_eq!(s.wal_transactions, 1);
+        assert_eq!(s.pages as usize, fx.v2.len() / PAGE_SIZE);
+        assert_eq!(s.wal_frames as usize, wal[WAL_HEADER_LEN..].len() / WAL_FRAME_LEN);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn later_transactions_win_and_uncommitted_frames_are_dropped() {
+        let fx = fixture("wal-multi");
+        let mut wal = wal_header(SALTS);
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v1, &fx.v2, true, SALTS));
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v2, &fx.v3, true, SALTS));
+        assert_eq!(decrypt_with_wal(&fx, &wal).unwrap(), fx.v3);
+
+        // The third version without its commit frame is not applied.
+        let mut wal = wal_header(SALTS);
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v1, &fx.v2, true, SALTS));
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v2, &fx.v3, false, SALTS));
+        let got = decrypt_with_wal(&fx, &wal).unwrap();
+        assert_eq!(got, fx.v2);
+        assert_opens(&got, &fx.dir, 1100);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn incomplete_trailing_frame_and_stale_frames_are_ignored() {
+        let fx = fixture("wal-tail");
+        let mut wal = wal_header(SALTS);
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v1, &fx.v2, true, SALTS));
+        let committed = wal.clone();
+
+        // Half a frame at the end (rekordbox mid-write).
+        let mut torn = committed.clone();
+        torn.extend_from_slice(&txn(&fx.keys, &fx.salt, &fx.v2, &fx.v3, true, SALTS)[..2000]);
+        assert_eq!(decrypt_with_wal(&fx, &torn).unwrap(), fx.v2);
+
+        // A committed-looking frame from before the last checkpoint carries
+        // other salts and must not be replayed.
+        let mut stale = committed.clone();
+        stale.extend(txn(&fx.keys, &fx.salt, &fx.v2, &fx.v3, true, [9; 8]));
+        assert_eq!(decrypt_with_wal(&fx, &stale).unwrap(), fx.v2);
+
+        // Zero padding after the frames, and a log that is only a header.
+        let mut padded = committed.clone();
+        padded.extend(vec![0u8; WAL_FRAME_LEN * 2]);
+        assert_eq!(decrypt_with_wal(&fx, &padded).unwrap(), fx.v2);
+        assert_eq!(decrypt_with_wal(&fx, &wal_header(SALTS)).unwrap(), fx.v1);
+        assert_eq!(decrypt_with_wal(&fx, &[]).unwrap(), fx.v1);
+        assert_eq!(decrypt_with_wal(&fx, &[0u8; 10]).unwrap(), fx.v1);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn damaged_frames_are_an_error_only_when_a_commit_depends_on_them() {
+        let fx = fixture("wal-damage");
+        let mut wal = wal_header(SALTS);
+        wal.extend(txn(&fx.keys, &fx.salt, &fx.v1, &fx.v2, true, SALTS));
+        let committed_len = wal.len();
+
+        // A flipped byte inside the committed transaction: error, not garbage.
+        let mut bad = wal.clone();
+        bad[WAL_HEADER_LEN + 24 + 100] ^= 1;
+        let err = decrypt_with_wal(&fx, &bad).unwrap_err();
+        assert!(err.contains("damaged") && err.contains("integrity"), "{err}");
+
+        // The same flip in an uncommitted tail is just a tail.
+        let mut tail = wal.clone();
+        tail.extend(txn(&fx.keys, &fx.salt, &fx.v2, &fx.v3, false, SALTS));
+        tail[committed_len + 24 + 100] ^= 1;
+        assert_eq!(decrypt_with_wal(&fx, &tail).unwrap(), fx.v2);
+
+        // A wrong key can't read the log either.
+        let mut w = fx.enc.as_os_str().to_owned();
+        w.push("-wal");
+        std::fs::write(&w, &wal).unwrap();
+        assert!(decrypt_database(&fx.enc, &fx.dir.join("x.db"), "wrong").is_err());
+
+        // Something that isn't a WAL at all.
+        let err = decrypt_with_wal(&fx, &[0xEE; 64]).unwrap_err();
+        assert!(err.contains("write-ahead log"), "{err}");
+        let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
     #[test]
