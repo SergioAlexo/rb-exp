@@ -200,9 +200,9 @@ fn replay_wal(keys: &Keys, wal: &[u8], dst: &Path, summary: &mut DecryptSummary)
         return Err("The -wal file doesn't use 4096-byte pages".into());
     }
     let salts = &wal[16..24];
-    // chunks_exact drops an incomplete frame at the end.
-    let frames: Vec<&[u8]> =
-        wal[WAL_HEADER_LEN..].chunks_exact(WAL_FRAME_LEN).take_while(|f| &f[8..16] == salts).collect();
+    // as_chunks leaves out an incomplete frame at the end.
+    let frames: Vec<&[u8; WAL_FRAME_LEN]> =
+        wal[WAL_HEADER_LEN..].as_chunks::<WAL_FRAME_LEN>().0.iter().take_while(|f| &f[8..16] == salts).collect();
 
     let mut file: Option<File> = None;
     let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
