@@ -25,11 +25,13 @@ Running the same command again only copies what changed.
 
 ## Install
 
+You need [Rust](https://rustup.rs) 1.91 or newer. Install straight from GitHub:
+
 ```sh
-cargo install rb-exp
+cargo install --git https://github.com/SergioAlexo/rb-exp
 ```
 
-Or download a binary from [Releases](https://github.com/sergioalexo/rb-exp/releases).
+There are no prebuilt binaries yet, and rb-exp isn't on crates.io. Run the same command again to update.
 
 ## Usage
 
@@ -129,7 +131,7 @@ Tracks rekordbox doesn't know can also carry `title`, `artist`, `album`, `genre`
 
 ```toml
 [dependencies]
-rb-exp = { version = "0.1", default-features = false }   # no CLI dependencies
+rb-exp = { git = "https://github.com/SergioAlexo/rb-exp", default-features = false }   # no CLI dependencies
 ```
 
 ```rust
